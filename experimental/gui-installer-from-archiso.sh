@@ -158,7 +158,15 @@ set -e
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-die()   { echo -e "${RED}[FAIL]${NC}  $*"; exit 1; }
+report_error() {
+    if [ -n "${YAGIS_ERROR_FILE:-}" ]; then
+        printf '%s\n' "$*" > "$YAGIS_ERROR_FILE"
+    fi
+}
+die()   { echo -e "${RED}[FAIL]${NC}  $*"; report_error "$*"; exit 1; }
+if [ -n "${YAGIS_ERROR_FILE:-}" ]; then
+    trap 'report_error "Installer command failed at line $LINENO (status $?). See the console for its output."' ERR
+fi
 ask()   { echo -e "${CYAN}[INPUT]${NC} $*"; }
 
 for cmd in arch-chroot genfstab links; do
@@ -688,8 +696,10 @@ info "============================================================"
 
 rm -f /mnt/gentoo/root/chroot-install.sh
 
-info "Unmounting filesystems..."
-umount -R /mnt/gentoo 2>/dev/null
+if [ "${YAGIS_KEEP_MOUNTED:-}" != yes ]; then
+    info "Unmounting filesystems..."
+    umount -R /mnt/gentoo 2>/dev/null
+fi
 
 echo ""
 info "============================================================"
@@ -708,6 +718,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import traceback
 
 GTK4 = sys.argv[1] == "4"
@@ -792,8 +803,14 @@ def choice(*items):
 class Installer:
     def __init__(self, app):
         self.running = False
+        self.in_chroot = False
+        self.target_mounted = False
+        self.result = None
+        self.result_detail = ""
+        self.diagnostics = tempfile.TemporaryDirectory(prefix="yagis-install-")
+        self.error_file = Path(self.diagnostics.name) / "error"
         self.window = Gtk.ApplicationWindow(application=app, title="YAGIS · Gentoo installer")
-        self.window.connect("close-request" if GTK4 else "delete-event", lambda *_: self.running)
+        self.window.connect("close-request" if GTK4 else "delete-event", self.close_requested)
         self.shell = Gtk.Box(spacing=0)
         style(self.shell, "shell")
         set_child(self.window, self.shell)
@@ -1043,7 +1060,14 @@ EMERGE_DEFAULT_OPTS="--keep-going"
         body = column(12)
         style(body, "content")
         self.pages.add_named(body, "console")
-        add(body, label("Installation console", "title"))
+        heading = Gtk.Box(spacing=12)
+        self.console_title = label("Installation console", "title")
+        add(heading, self.console_title, True)
+        self.result_button = Gtk.Button(label="Installation options")
+        self.result_button.connect("clicked", lambda *_: self.show_result())
+        self.result_button.set_sensitive(False)
+        add(heading, self.result_button)
+        add(body, heading)
         self.status = label("Follow the prompts below. Download the matching Stage 3 into /mnt/gentoo, then press q to leave Links.")
         add(body, self.status)
         self.terminal = Vte.Terminal()
@@ -1134,9 +1158,15 @@ EMERGE_DEFAULT_OPTS="--keep-going"
         except ValueError as error:
             self.advanced_error.set_text(str(error))
             return
+        self.error_file.unlink(missing_ok=True)
+        settings += [f"YAGIS_ERROR_FILE={self.error_file}", "YAGIS_KEEP_MOUNTED=yes"]
+        self.result = None
+        self.result_button.set_sensitive(False)
         self.running = True
         self.close.set_sensitive(False)
-        self.stage.set_text("Installation console")
+        self.set_console_title("Installation console")
+        self.status.set_text("Follow the prompts below. Download the matching Stage 3 into /mnt/gentoo, then press q to leave Links.")
+        self.terminal.reset(True, True)
         self.pages.set_visible_child_name("console")
         self.terminal.grab_focus()
         self.terminal.spawn_async(
@@ -1147,18 +1177,140 @@ EMERGE_DEFAULT_OPTS="--keep-going"
 
     def spawned(self, terminal, pid, error, answers):
         if error:
-            self.running = False
-            self.close.set_sensitive(True)
-            self.status.set_text(f"Could not launch the installer: {error.message}")
+            self.finish_install(False, f"Could not launch the installer: {error.message}")
             return
         terminal.feed_child(answers)
 
+    def set_console_title(self, title):
+        self.stage.set_text(title)
+        self.console_title.set_text(title)
+
     def finished(self, terminal, status):
+        code = os.waitstatus_to_exitcode(status)
+        if self.in_chroot:
+            self.in_chroot = False
+            self.running = False
+            self.close.set_sensitive(True)
+            self.status.set_text(f"Chroot shell exited with status {code}.")
+            self.result_button.set_sensitive(True)
+            self.show_result()
+            return
+        if code == 0:
+            self.target_mounted = True
+            self.finish_install(True, "Gentoo installation completed.")
+            return
+        detail = f"Installer exited with status {code}. See the console for details."
+        try:
+            detail = self.error_file.read_text().strip() or detail
+        except OSError:
+            pass
+        self.finish_install(False, detail)
+
+    def finish_install(self, success, detail):
         self.running = False
         self.close.set_sensitive(True)
-        code = os.waitstatus_to_exitcode(status)
-        self.status.set_text("Installation finished. Remove the installation media and reboot."
-                             if code == 0 else f"Installer exited with status {code}. See the console for details.")
+        self.result = success
+        self.result_detail = detail
+        self.set_console_title("Installation completed" if success else "Installation failed")
+        self.status.set_text(detail)
+        self.result_button.set_sensitive(True)
+        self.show_result()
+
+    def show_result(self):
+        if self.result is None or self.running:
+            return
+        title = self.console_title.get_text()
+        dialog = Gtk.Dialog(title=title, transient_for=self.window, modal=True)
+        box = dialog.get_content_area()
+        box.set_spacing(12)
+        active = label(self.result_detail)
+        active.set_max_width_chars(65)
+        active.set_margin_start(18)
+        active.set_margin_end(18)
+        active.set_margin_top(12)
+        add(box, active)
+        if self.result:
+            dialog.add_button("Enter chroot", 1)
+            dialog.add_button("Exit to TTY", 2)
+            dialog.add_button("Reboot", 3)
+        else:
+            read_output = getattr(self.terminal, "get_text_range_format", None)
+            if read_output is not None:
+                cursor_col, row = self.terminal.get_cursor_position()
+                output, _ = read_output(Vte.Format.TEXT, max(0, row - 8), 0, row, cursor_col + 1)
+                lines = [line.strip()[:160] for line in (output or "").splitlines() if line.strip()]
+                if lines:
+                    output_label = label("\n".join(lines[-5:]))
+                    output_label.set_max_width_chars(65)
+                    output_label.set_selectable(True)
+                    output_label.set_margin_start(18)
+                    output_label.set_margin_end(18)
+                    add(box, output_label)
+            note = label("The target may contain a partial installation. Review the console and check your mounts before retrying.")
+            note.set_max_width_chars(65)
+            note.set_margin_start(18)
+            note.set_margin_end(18)
+            add(box, note)
+            dialog.add_button("Exit installer", 2)
+            dialog.add_button("Redo setup", 4)
+        dialog.connect("response", self.result_response)
+        if not GTK4:
+            dialog.show_all()
+        dialog.present()
+
+    def result_response(self, dialog, response):
+        dialog.destroy()
+        if response == 1:
+            self.enter_chroot()
+        elif response == 2:
+            self.window.close()
+        elif response == 3 and self.unmount_target():
+            if subprocess.run(["reboot"]).returncode == 0:
+                self.window.close()
+            else:
+                self.status.set_text("Reboot failed. You can exit and reboot from the live session.")
+        elif response == 4:
+            self.result = None
+            self.ready.set_active(False)
+            self.show_setup()
+
+    def enter_chroot(self):
+        self.in_chroot = True
+        self.running = True
+        self.close.set_sensitive(False)
+        self.result_button.set_sensitive(False)
+        self.status.set_text("Chroot shell is open. Type exit to return to the completion options.")
+        self.terminal.grab_focus()
+        self.terminal.spawn_async(
+            Vte.PtyFlags.DEFAULT, str(DIRECTORY), ["arch-chroot", "/mnt/gentoo", "/bin/bash"],
+            None, GLib.SpawnFlags.SEARCH_PATH, None, None, -1, None,
+            self.chroot_spawned, None,
+        )
+
+    def chroot_spawned(self, terminal, pid, error, _):
+        if error:
+            self.in_chroot = False
+            self.running = False
+            self.close.set_sensitive(True)
+            self.result_button.set_sensitive(True)
+            self.status.set_text(f"Could not enter the chroot: {error.message}")
+
+    def unmount_target(self):
+        if not self.target_mounted:
+            return True
+        if subprocess.run(["mountpoint", "-q", "/mnt/gentoo"]).returncode == 32:
+            self.target_mounted = False
+            return True
+        result = subprocess.run(["umount", "-R", "/mnt/gentoo"], capture_output=True, text=True)
+        if result.returncode:
+            detail = result.stderr.strip()
+            self.status.set_text(f"Could not unmount the target. {detail}")
+            return False
+        self.target_mounted = False
+        return True
+
+    def close_requested(self, *_):
+        return self.running or not self.unmount_target()
 
 
 def activate(app):
