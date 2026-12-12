@@ -1,5 +1,11 @@
 #!/bin/bash
 # Standalone experimental YAGIS installer with inline sources.
+
+# HEY YOU, YES YOU!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+# THIS GUI VERSION IS VIBECODED!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+# MADE WITH CODEX, GPT-6.2-SOL!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+# HIGHLY EXPERIMENTAL, BUT WORKS!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
 set -e
 bundle_dir=$(mktemp -d)
 cleanup() {
