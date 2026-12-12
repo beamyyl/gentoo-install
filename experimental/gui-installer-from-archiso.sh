@@ -23,12 +23,25 @@ cat > "$bundle_dir/gentoo-install" <<'YAGIS_LAUNCHER'
 set -e
 
 directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+run_gui() {
+    if [[ -d /run/systemd/system ]] && command -v systemd-inhibit >/dev/null; then
+        systemd-inhibit --what=sleep:idle --mode=block --who=YAGIS \
+            --why="Gentoo installation in progress" python3 "$directory/installer-ui.py" "$1"
+    else
+        python3 "$directory/installer-ui.py" "$1"
+    fi
+}
+
 # startx splits client arguments. Use this executable as its client and
 # pass the session settings through the environment.
 if [[ ${YAGIS_X_SESSION:-} == 1 ]]; then
     openbox >>"$YAGIS_X_LOG" 2>&1 &
+    if command -v xset >/dev/null; then
+        xset s off >>"$YAGIS_X_LOG" 2>&1 || true
+        xset -dpms >>"$YAGIS_X_LOG" 2>&1 || true
+    fi
     status=0
-    GDK_BACKEND=x11 python3 "$directory/installer-ui.py" "$YAGIS_X_TOOLKIT" >>"$YAGIS_X_LOG" 2>&1 || status=$?
+    GDK_BACKEND=x11 run_gui "$YAGIS_X_TOOLKIT" >>"$YAGIS_X_LOG" 2>&1 || status=$?
     printf '\nYAGIS exit status: %s\n' "$status" >>"$YAGIS_X_LOG"
     exit "$status"
 fi
@@ -111,7 +124,8 @@ if ! python3 "$directory/installer-ui.py" "$toolkit" --check; then
 fi
 
 if [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]]; then
-    exec python3 "$directory/installer-ui.py" "$toolkit"
+    run_gui "$toolkit"
+    exit 0
 fi
 if ! command -v startx >/dev/null || ! command -v openbox >/dev/null; then
     echo "Start a graphical session or install Xorg, xinit and Openbox on the live system." >&2
@@ -1155,6 +1169,11 @@ def activate(app):
     else:
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     app.installer = Installer(app)
+    app.inhibit(
+        app.installer.window,
+        Gtk.ApplicationInhibitFlags.IDLE | Gtk.ApplicationInhibitFlags.SUSPEND,
+        "Gentoo installation in progress",
+    )
 
 
 if __name__ == "__main__":
